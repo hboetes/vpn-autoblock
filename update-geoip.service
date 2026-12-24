@@ -1,0 +1,8 @@
+[Unit]
+Description=Update the IP to country database for vpn-autoblock
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/update-geoip

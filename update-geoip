@@ -1,0 +1,22 @@
+#!/bin/zsh -x
+# Fetch the current IP to country database for vpn-autoblock.
+# Data: IP Geolocation by DB-IP (https://db-ip.com), CC BY 4.0,
+# packaged by https://github.com/sapics/ip-location-db
+set -e
+
+name=dbip-country-ipv4.mmdb
+base=https://github.com/sapics/ip-location-db/releases/download
+dir=/var/lib/vpn-autoblock
+
+mkdir -p $dir
+cd $dir
+curl -fsSL --retry 3 -o new.mmdb $base/latest/$name
+curl -fsSL --retry 3 -o new.sha256 $base/checksum/$name.sha256
+
+read -r sum rest < new.sha256
+echo "$sum  new.mmdb" | sha256sum -c -
+
+# Only replace the old one if the new one gives an answer.
+mmdblookup --file new.mmdb --ip 8.8.8.8 country iso_code
+mv new.mmdb country.mmdb
+rm new.sha256

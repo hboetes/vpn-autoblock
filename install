@@ -1,0 +1,26 @@
+#!/bin/zsh -x
+# Install or upgrade vpn-autoblock. An existing config file is kept.
+set -e
+cd ${0:A:h}
+
+for cmd in python3 nft curl mmdblookup; do
+    if ! command -v $cmd > /dev/null; then
+        echo "$cmd is missing, see the dependencies in README.md"
+        exit 1
+    fi
+done
+
+install -m 755 vpn-autoblock update-geoip /usr/local/sbin/
+install -m 644 vpn-autoblock.service update-geoip.service update-geoip.timer /etc/systemd/system/
+if [[ ! -e /etc/vpn-autoblock.conf ]]; then
+    install -m 644 vpn-autoblock.conf /etc/
+fi
+
+# Without the database everything works, only the country is shown as ??
+/usr/local/sbin/update-geoip || echo "No country database, continuing without it"
+
+systemctl daemon-reload
+systemctl enable --now update-geoip.timer
+systemctl enable vpn-autoblock
+systemctl restart vpn-autoblock
+systemctl --no-pager status vpn-autoblock

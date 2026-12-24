@@ -1,0 +1,9 @@
+#!/bin/zsh -x
+# Remove vpn-autoblock and unblock everything. The config file is kept.
+
+systemctl disable --now vpn-autoblock update-geoip.timer
+nft delete table inet auto_blocks
+rm -f /usr/local/sbin/{vpn-autoblock,update-geoip}
+rm -f /etc/systemd/system/{vpn-autoblock.service,update-geoip.service,update-geoip.timer}
+rm -rf /var/lib/vpn-autoblock
+systemctl daemon-reload

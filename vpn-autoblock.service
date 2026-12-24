@@ -1,0 +1,12 @@
+[Unit]
+Description=Block IPs spraying usernames at OpenVPN Access Server
+After=nftables.service
+
+[Service]
+ExecStart=/usr/local/sbin/vpn-autoblock
+ExecStopPost=-/usr/local/sbin/vpn-autoblock --save
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

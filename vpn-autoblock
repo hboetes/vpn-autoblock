@@ -1,0 +1,250 @@
+#!/usr/bin/python3
+"""Block IPs that spray usernames at OpenVPN Access Server.
+
+Follows openvpnas.log and adds offending IPv4 addresses to an nftables set,
+where they expire once they stop trying. See /etc/vpn-autoblock.conf.
+"""
+
+import argparse
+import ast
+import configparser
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from collections import defaultdict
+
+CONFIG = "/etc/vpn-autoblock.conf"
+STATE_DIR = "/var/lib/vpn-autoblock"
+SAVE_FILE = STATE_DIR + "/blocked.nft"
+GEO_DB = STATE_DIR + "/country.mmdb"
+NFT_SET = ["inet", "auto_blocks", "auto4"]
+
+DEFAULTS = {
+    "apply": "no",
+    "valid_user": "",
+    "known_users": "",
+    "allow": "",
+    "max_bad_names": "3",
+    "max_any_names": "10",
+    "window_hours": "24",
+    "block_time": "30d",
+    "log": "/var/log/openvpnas.log",
+}
+
+TABLE = """
+table inet auto_blocks {{
+    set auto4 {{
+        type ipv4_addr
+        size 65535
+        flags dynamic,timeout
+    }}
+    chain prerouting {{
+        type filter hook prerouting priority raw; policy accept;
+    }}
+}}
+flush chain inet auto_blocks prerouting
+# Every new attempt renews the block.
+add rule inet auto_blocks prerouting ip saddr @auto4 update @auto4 {{ ip saddr timeout {block_time} }} counter drop
+"""
+
+
+class Config:
+    def __init__(self, path):
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_dict({"vpn-autoblock": DEFAULTS})
+        with open(path) as handle:
+            parser.read_file(handle)
+        section = parser["vpn-autoblock"]
+        unknown = set(section) - set(DEFAULTS)
+        if unknown:
+            raise ValueError(f"unknown setting in {path}: {', '.join(sorted(unknown))}")
+
+        self.apply = section.getboolean("apply")
+        pattern = section["valid_user"].strip()
+        self.valid_user = re.compile(pattern, re.IGNORECASE) if pattern else None
+        self.known_users = set(section["known_users"].lower().split())
+        self.allow = [ipaddress.ip_network(net) for net in section["allow"].split()]
+        self.max_bad_names = section.getint("max_bad_names")
+        self.max_any_names = section.getint("max_any_names")
+        self.window = section.getint("window_hours") * 3600
+        self.block_time = section["block_time"].strip()
+        self.log = section["log"].strip()
+        if min(self.max_bad_names, self.max_any_names, self.window) < 1:
+            raise ValueError("max_bad_names, max_any_names and window_hours must be at least 1")
+        if not re.fullmatch(r"(\d+[dhms])+", self.block_time):
+            raise ValueError(f"block_time should look like 30d or 12h, not {self.block_time!r}")
+
+
+def nft(*args, script=None):
+    return subprocess.run(
+        ["nft", *args], check=True, input=script, stdout=subprocess.PIPE, text=True, timeout=30
+    ).stdout
+
+
+def setup(block_time):
+    """Create the table if needed. Addresses that are already blocked stay."""
+    nft("-f", "-", script=TABLE.format(block_time=block_time))
+    if os.path.exists(SAVE_FILE):
+        nft("-f", SAVE_FILE)
+
+
+def save():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    text = nft("list", "set", *NFT_SET)
+    with open(SAVE_FILE + ".tmp", "w") as handle:
+        handle.write(text)
+    os.replace(SAVE_FILE + ".tmp", SAVE_FILE)
+
+
+def blocked_now():
+    data = json.loads(nft("-j", "list", "set", *NFT_SET))
+    found = set()
+    for item in data["nftables"]:
+        for elem in item.get("set", {}).get("elem", []):
+            found.add(elem["elem"]["val"] if isinstance(elem, dict) else elem)
+    return found
+
+
+def country(ip):
+    """Return the country code, or ?? if it can't be found. Never fails."""
+    try:
+        out = subprocess.run(
+            ["mmdblookup", "--file", GEO_DB, "--ip", ip, "country", "iso_code"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5,
+        ).stdout
+    except (subprocess.SubprocessError, OSError):
+        return "??"
+    found = re.search(r'"([A-Z]{2})"', out)
+    return found.group(1) if found else "??"
+
+
+def parse(line):
+    """Return the LOG_DB record in a log line, or None."""
+    if "LOG_DB RECORD {" not in line:
+        return None
+    # The record is JSON inside a quoted Python string.
+    quoted = line.partition("LOG ERR: ")[2].strip()
+    candidates = [quoted[1:-1]]
+    try:
+        candidates.insert(0, ast.literal_eval(quoted))
+    except (ValueError, SyntaxError):
+        pass
+    for text in candidates:
+        try:
+            record = json.loads(text.partition("LOG_DB RECORD ")[2])
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(record, dict):
+            return record
+    return None
+
+
+class Detector:
+    def __init__(self, config):
+        self.config = config
+        self.names = defaultdict(dict)      # ip -> {username: last seen}
+
+    def blockable(self, ip):
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        # is_global excludes 127.0.0.1, private and other reserved ranges
+        return (
+            addr.version == 4
+            and addr.is_global
+            and not any(addr in net for net in self.config.allow)
+        )
+
+    def is_bad(self, user):
+        pattern = self.config.valid_user
+        return bool(pattern) and user not in self.config.known_users and not pattern.fullmatch(user)
+
+    def check(self, record):
+        """Return (ip, reason) if this record puts an address over a limit."""
+        now = time.time()
+        ip = record.get("real_ip") or ""
+        user = str(record.get("username") or "").strip().lower()
+        seen_at = record.get("timestamp") or now
+        if record.get("auth") != 0 or not user or now - seen_at > self.config.window:
+            return None
+        if not self.blockable(ip):
+            return None
+
+        names = self.names[ip]
+        names[user] = seen_at
+        for old in [u for u, t in names.items() if now - t > self.config.window]:
+            del names[old]
+
+        bad = [u for u in names if self.is_bad(u)]
+        if len(bad) >= self.config.max_bad_names:
+            return ip, f"invalid usernames: {', '.join(map(repr, bad[:5]))}"
+        if len(names) >= self.config.max_any_names:
+            return ip, f"{len(names)} different usernames"
+        return None
+
+
+def follow(log):
+    """Yield the current log and everything added later, across rotations."""
+    cmd = ["tail", "-n", "+1", "-F", log]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace") as tail:
+        yield from tail.stdout
+    raise OSError("tail stopped")
+
+
+def read(files):
+    for name in files:
+        with open(name, errors="replace") as handle:
+            yield from handle
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--config", default=CONFIG, help=f"default: {CONFIG}")
+    parser.add_argument("--save", action="store_true", help="save the blocked addresses and exit")
+    parser.add_argument("files", nargs="*", help="only report who would be blocked, based on these logs")
+    args = parser.parse_args()
+
+    config = Config(args.config)
+    apply = config.apply and not args.files
+    if args.save:
+        if apply:
+            save()
+        return
+    if apply:
+        setup(config.block_time)
+    elif not args.files:
+        print("dry run: apply is off in the config, nothing will be blocked", flush=True)
+
+    detector = Detector(config)
+    handled = {}            # ip -> when we last dealt with it
+    for line in read(args.files) if args.files else follow(config.log):
+        record = parse(line)
+        hit = record and detector.check(record)
+        if not hit:
+            continue
+        ip, reason = hit
+        if not apply:
+            if ip not in handled:
+                print(f"would block {ip} ({country(ip)}): {reason}", flush=True)
+        elif time.time() - handled.get(ip, 0) > 60 and ip not in blocked_now():
+            nft("add", "element", *NFT_SET, f"{{ {ip} timeout {config.block_time} }}")
+            save()
+            print(f"blocked {ip} ({country(ip)}): {reason}", flush=True)
+        handled[ip] = time.time()
+
+    if args.files:
+        print(f"{len(handled)} address(es) would be blocked")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except (subprocess.SubprocessError, configparser.Error, re.error, OSError, ValueError, KeyError) as err:
+        sys.exit(f"vpn-autoblock: {type(err).__name__}: {err}")

@@ -122,13 +122,58 @@ Remove it all, except for the config file:
   who give up get unblocked.
 - Blocks survive a reboot. They are saved in `/var/lib/vpn-autoblock`.
 - It has its own nftables table and doesn't touch the rules of Access Server.
-- `systemctl restart nftables` can flush all rules, including those of Access
-  Server. The script restores its own table at its next start.
+- It doesn't need `nftables.service`. If you do have that enabled, see
+  [below](#keep-nftablesservice-from-flushing-access-server).
 - Only IPv4 is blocked.
 - Access Server sometimes logs 127.0.0.1 instead of the real address. Those
   attempts are ignored, the next one usually has the real address.
+- One username with many different passwords isn't noticed, because it looks
+  like a colleague who forgot theirs. The lockout policy of Access Server
+  covers that.
+- With your office in `allow`, `max_any_names` can be a lot lower, such as 3.
+  Someone at home only uses one username.
 - The country is only shown, never used to decide anything. Attackers rent
   servers everywhere.
+
+## Keep nftables.service from flushing Access Server
+
+Access Server 3.3.0 keeps its own rules in nftables, including the ones that
+let your users in. On Enterprise Linux 10, stopping, restarting or
+reloading `nftables.service` flushes all tables, so those too. An update of
+the nftables package restarts the service if it's running, which is a nasty
+surprise if your updates run at night.
+
+If you use `nftables.service` for rules of your own, this stops it from
+flushing anything:
+```
+mkdir -p /etc/systemd/system/nftables.service.d
+cat > /etc/systemd/system/nftables.service.d/no-flush.conf << 'EOF'
+[Service]
+ExecStop=
+ExecReload=
+ExecReload=/sbin/nft -f /etc/sysconfig/nftables.conf
+EOF
+systemctl daemon-reload
+```
+
+Your own files are then loaded on top of what is already there, so start each
+of them with these lines, to replace the table instead of adding every rule
+twice:
+```
+table inet my_table
+delete table inet my_table
+```
+
+To see if it works, with another way in at hand. No output means that all
+tables are still there:
+```
+nft list tables | sort > /tmp/before
+systemctl restart nftables
+nft list tables | sort | diff /tmp/before -
+```
+
+If a table did go missing, `systemctl restart openvpnas` should bring the rules
+of Access Server back. That disconnects your VPN users.
 
 ## Credits
 
